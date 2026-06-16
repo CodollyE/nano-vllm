@@ -10,7 +10,7 @@ class SequenceStatus(Enum):
     RUNNING = auto()
     FINISHED = auto()
 
-
+# 每个sequence实体表示一个生成请求 
 class Sequence:
     block_size = 256
     counter = count()
@@ -36,7 +36,7 @@ class Sequence:
     def __getitem__(self, key):
         return self.token_ids[key]
 
-    @property
+    @property # 用来把类中的无参方法变成“访问属性”的方式：使用的时候不用括号
     def is_finished(self):
         return self.status == SequenceStatus.FINISHED
 

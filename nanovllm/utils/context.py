@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import torch
 
 
+# 可以看作一个class
 @dataclass(slots=True)
 class Context:
     is_prefill: bool = False

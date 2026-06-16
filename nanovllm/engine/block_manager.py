@@ -105,6 +105,8 @@ class BlockManager:
 
     def may_append(self, seq: Sequence):
         if len(seq) % self.block_size == 1:
+            # len(seq) 表示当前seq的token数量（已存在kv cache里的上下文token数），
+            # 若加上一个token后正好是block_size的整数倍了，则需要分配一个新的block
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
