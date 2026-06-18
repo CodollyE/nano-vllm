@@ -29,32 +29,49 @@ class ModelRunner:
         # 初始化分布式与设备
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         # 用nccl + tcp初始化进程组
-        torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
-        load_model(self.model, config.model)
-        self.sampler = Sampler()
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        # 确保初始化的时候张量在gpu上，并进行图捕获，完成后设置回cpu
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+        try:
+            torch.cuda.set_device(rank)
+            torch.set_default_dtype(hf_config.dtype)
+            torch.set_default_device("cuda")
+            self.model = Qwen3ForCausalLM(hf_config)
+            load_model(self.model, config.model)
+            self.sampler = Sampler()
+            self.warmup_model()
+            self.allocate_kv_cache()
+            if not self.enforce_eager:
+                self.capture_cudagraph()
+            # 确保初始化的时候张量在gpu上，并进行图捕获，完成后设置回cpu
+            torch.set_default_device("cpu")
+            torch.set_default_dtype(default_dtype)
 
-        if self.world_size > 1: # 若张量并行
-            # shm是进程间的共享内存区
-            if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
-                dist.barrier() # 使用分布式屏障确保所有进程都在这里等待，直到rank 0创建好共享内存并准备就绪
-            else:
-                dist.barrier() # 非 0 rank先在此等待，保证rank 0创建好共享内存后再继续执行
-                self.shm = SharedMemory(name="nanovllm")
-                self.loop() # 子进程进入阻塞的事件循环，等待主进程发送命令
+            if self.world_size > 1: # 若张量并行
+                # shm是进程间的共享内存区
+                if rank == 0:
+                    self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                    dist.barrier() # 使用分布式屏障确保所有进程都在这里等待，直到rank 0创建好共享内存并准备就绪
+                else:
+                    dist.barrier() # 非 0 rank先在此等待，保证rank 0创建好共享内存后再继续执行
+                    self.shm = SharedMemory(name="nanovllm")
+                    self.loop() # 子进程进入阻塞的事件循环，等待主进程发送命令
+        except Exception:
+            torch.set_default_device("cpu")
+            torch.set_default_dtype(default_dtype)
+            for name in ("model", "sampler", "kv_cache", "graphs", "graph_pool"):
+                if hasattr(self, name):
+                    delattr(self, name)
+            torch.cuda.empty_cache()
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            raise
 
     def exit(self):
+        if hasattr(self, "model"):
+            del self.model
+        if hasattr(self, "sampler"):
+            del self.sampler
+        if hasattr(self, "kv_cache"):
+            del self.kv_cache
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -63,6 +80,7 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         dist.destroy_process_group()
 
     def loop(self):
@@ -163,12 +181,20 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         for seq in seqs:
-            start = seq.num_cached_tokens
-            seqlen_q = seq.num_scheduled_tokens
-            end = start + seqlen_q
-            seqlen_k = end
-            input_ids.extend(seq[start:end])
-            positions.extend(range(start, end))
+            if seq.is_prefill:
+                start = seq.num_cached_tokens
+                seqlen_q = seq.num_scheduled_tokens
+                end = start + seqlen_q
+                seqlen_k = end
+                input_ids.extend(seq[start:end])
+                positions.extend(range(start, end))
+            else:
+                start = len(seq) - 1
+                seqlen_q = 1
+                end = len(seq)
+                seqlen_k = end
+                input_ids.append(seq.last_token)
+                positions.append(start)
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q) # 记录最大的长度，后续要统一这个长度

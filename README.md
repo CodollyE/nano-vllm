@@ -61,6 +61,64 @@ See `bench.py` for benchmark.
 | Nano-vLLM      | 133,966     | 93.41    | 1434.13               |
 
 
+## Local Optimizations
+
+This fork adds several scheduling-oriented inference optimizations while keeping the original project structure:
+
+* **Mixed prefill/decode batching** - prefill and decode requests can be executed in the same model step.
+* **Configurable scheduling policy** - `schedule_policy` supports:
+  * `decode_first`: vLLM-style default. Schedule running decode requests first, then use the remaining token budget for prefill.
+  * `prefill_first`: prioritize waiting prefill requests to reduce first-token latency.
+  * `legacy`: original behavior. If any prefill is scheduled, decode waits for a later batch.
+* **Prefill budget reservation** - `min_prefill_token_fraction` reserves a minimum fraction of the decode-first token budget for prefill when waiting requests exist.
+* **Continuous batching arrival benchmark** - `bench_arrival.py` compares traditional static batching under request arrivals with continuous batching.
+* **Scheduling policy benchmark** - `bench_schedule_policy.py` compares `decode_first`, `prefill_first`, and `legacy` on the same workload.
+
+Example:
+
+```python
+from nanovllm import LLM
+
+llm = LLM(
+    "/YOUR/MODEL/PATH",
+    schedule_policy="decode_first",
+    min_prefill_token_fraction=0.2,
+)
+```
+
+### Continuous Batching Benchmark
+
+Command:
+
+```bash
+python bench_arrival.py \
+  --model ~/huggingface/Qwen3-0.6B/ \
+  --num-seqs 32 \
+  --max-input-len 512 \
+  --max-ouput-len 128 \
+  --arrival fixed \
+  --qps 8 \
+  --schedule-policy decode_first \
+  --min-prefill-token-fraction 0.2
+```
+
+**Test Configuration:**
+- Hardware: local CUDA environment
+- Model: Qwen3-0.6B
+- Total Requests: 32 sequences
+- Arrival Pattern: fixed QPS, 8 requests/s
+- Input Length: randomly sampled between 100–512 tokens
+- Output Length: randomly sampled between 100–128 tokens
+- Scheduling: `decode_first` with `min_prefill_token_fraction=0.2`
+
+**Performance Results:**
+| Batching Mode | Time (s) | Steps | Decode Throughput (tokens/s) | All-token Throughput (tokens/s) | TTFT p50 (s) | TTFT p90 (s) | E2E p50 (s) | E2E p90 (s) |
+|--------------|---------:|------:|------------------------------:|--------------------------------:|-------------:|-------------:|------------:|------------:|
+| Static batching under arrivals | 5.53 | 625 | 657.87 | 2391.25 | 0.090 | 0.331 | 1.032 | 1.271 |
+| Continuous batching | 5.07 | 287 | 717.20 | 2606.94 | 0.081 | 0.086 | 2.272 | 2.805 |
+
+In this request-arrival benchmark, continuous batching improves decode throughput by about **9.0%** and reduces TTFT p90 from **0.331s** to **0.086s**. E2E latency is higher in this specific configuration because continuous batching admits new arrivals immediately instead of draining each static batch to completion.
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=GeeeekExplorer/nano-vllm&type=Date)](https://www.star-history.com/#GeeeekExplorer/nano-vllm&Date)

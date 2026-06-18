@@ -12,6 +12,8 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens # prefill阶段最大批处理token数（一次Schedule中prefill阶段最多选多少个token)
         self.eos = config.eos # 结束token id
         self.block_size = config.kvcache_block_size # kv cache块大小（每个块包含多少token）
+        self.schedule_policy = config.schedule_policy
+        self.min_prefill_token_fraction = config.min_prefill_token_fraction
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque() # seq等待队列：等待prefill把prompt填入kv cache
         self.running: deque[Sequence] = deque() # seq运行队列: 已完成prefill的seq, 等着被取出做decode
@@ -22,11 +24,8 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
-        scheduled_seqs = []
-        num_batched_tokens = 0
-
-        # prefill
+    def schedule_prefill(self, scheduled_seqs: list[Sequence], num_batched_tokens: int) -> tuple[int, list[Sequence]]:
+        new_running = []
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0] # 拿出队首的seq
             remaining = self.max_num_batched_tokens - num_batched_tokens 
@@ -59,21 +58,22 @@ class Scheduler:
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks) # 分配
             seq.num_scheduled_tokens = min(num_tokens, remaining) # 这个seq这次安排要做多少个token
+            seq.is_prefill = True
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 # 做完了 prefill
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
-                self.running.append(seq)
+                new_running.append(seq)
             scheduled_seqs.append(seq)
             # 每一次while只选一个seq出来
+        return num_batched_tokens, new_running
 
-        if scheduled_seqs:
-            # 若至少有一个再prefill，直接返回
-            return scheduled_seqs, True
-
-        # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
+    def schedule_decode(self, scheduled_seqs: list[Sequence], num_batched_tokens: int, token_limit: int | None = None) -> int:
+        if token_limit is None:
+            token_limit = self.max_num_batched_tokens
+        while (self.running and len(scheduled_seqs) < self.max_num_seqs
+               and num_batched_tokens < token_limit):
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
                 # 检查是否可以append（即是否有足够的kvcache资源）来继续decode这个seq了
@@ -90,11 +90,35 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq) # 判断加一个token后会不会超出当前的block，如果超了就在页表里多分配一个block
                 scheduled_seqs.append(seq)
+                num_batched_tokens += 1
+        return num_batched_tokens
+
+    def schedule(self) -> tuple[list[Sequence], bool]:
+        scheduled_seqs = []
+        num_batched_tokens = 0
+        new_running = []
+
+        if self.schedule_policy == "decode_first":
+            token_limit = self.max_num_batched_tokens
+            if self.waiting and self.min_prefill_token_fraction > 0:
+                reserved = int(self.max_num_batched_tokens * self.min_prefill_token_fraction)
+                token_limit = max(0, self.max_num_batched_tokens - reserved)
+            num_batched_tokens = self.schedule_decode(scheduled_seqs, num_batched_tokens, token_limit)
+            num_batched_tokens, new_running = self.schedule_prefill(scheduled_seqs, num_batched_tokens)
+        elif self.schedule_policy == "prefill_first":
+            num_batched_tokens, new_running = self.schedule_prefill(scheduled_seqs, num_batched_tokens)
+            num_batched_tokens = self.schedule_decode(scheduled_seqs, num_batched_tokens)
+        else:
+            num_batched_tokens, new_running = self.schedule_prefill(scheduled_seqs, num_batched_tokens)
+            if not scheduled_seqs:
+                num_batched_tokens = self.schedule_decode(scheduled_seqs, num_batched_tokens)
         assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs)) 
+        decode_seqs = [seq for seq in scheduled_seqs if not seq.is_prefill]
+        self.running.extendleft(reversed(decode_seqs)) 
         # extendleft会逐个进行appendleft，所以要逆序一下，
         # 这样本次被调度的seq就会回到队首，等待下一轮继续decode
-        return scheduled_seqs, False
+        self.running.extend(new_running)
+        return scheduled_seqs, any(seq.is_prefill for seq in scheduled_seqs)
 
     def preempt(self, seq: Sequence):
         # 把一个正在运行（已完成 prefill、在 decode 阶段）的 Sequence 抢占回到 waiting 列表
@@ -113,7 +137,7 @@ class Scheduler:
             # 把本次写入kvcache的块进行hash，并在block_mannager中登记，后续可以按哈希复用这些block
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+            if seq.is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 # prefill还没完
                 continue
             seq.append_token(token_id)

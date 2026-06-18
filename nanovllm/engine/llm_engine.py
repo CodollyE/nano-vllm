@@ -24,6 +24,7 @@ class LLMEngine:
         config = Config(model, **config_kwargs)
         Sequence.block_size = config.kvcache_block_size
         # sequence: 表示一次生成任务的序列，包含输入token， 状态与调度的相关字段
+        self.exited = False
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -47,6 +48,9 @@ class LLMEngine:
         # 保证进程结束前会调用该方法做清理（如通知子进程退出并 join）
 
     def exit(self):
+        if self.exited:
+            return
+        self.exited = True
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
@@ -59,11 +63,12 @@ class LLMEngine:
         self.scheduler.add(seq)
         # 把这个 Sequence 加入 Scheduler 管理的等待队列，
         # 后续通过 schedule()/postprocess() 被调度到 ModelRunner 执行
+        return seq
 
     def step(self):
         # 从scheduler请求一次调度，返回要本次执行的一组sequence和是否prefill阶段
         seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs) # 负值用于区分prefill和decode
+        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs if seq.is_prefill) if is_prefill else -len(seqs) # 负值用于区分纯decode
         token_ids = self.model_runner.call("run", seqs, is_prefill) 
         # 返回每个seq的输出token id列表（可能是新生成的token，也可能是prefill阶段的输入token）
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
