@@ -35,6 +35,10 @@ class ModelRunner:
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
+        self.draft_model = None
+        if config.speculative_model is not None and config.num_speculative_tokens > 0:
+            self.draft_model = Qwen3ForCausalLM(config.draft_hf_config)
+            load_model(self.draft_model, config.speculative_model)
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -55,6 +59,8 @@ class ModelRunner:
                 self.loop() # 子进程进入阻塞的事件循环，等待主进程发送命令
 
     def exit(self):
+        if self.draft_model is not None:
+            del self.draft_model
         if self.world_size > 1:
             self.shm.close()
             dist.barrier()
@@ -221,6 +227,74 @@ class ModelRunner:
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
         return temperatures
 
+    def sample_logits(self, logits: torch.Tensor, temperatures: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = logits.float() / temperatures.unsqueeze(1)
+        probs = torch.softmax(logits, dim=-1)
+        token_ids = probs.div(torch.empty_like(probs).exponential_().clamp_min_(1e-10)).argmax(dim=-1)
+        token_probs = probs.gather(1, token_ids.unsqueeze(1)).squeeze(1)
+        return token_ids, token_probs
+
+    def sample_and_broadcast(self, logits: torch.Tensor | None, temperatures: torch.Tensor, batch_size: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.rank == 0:
+            token_ids, token_probs = self.sample_logits(logits, temperatures)
+        else:
+            token_ids = torch.empty(batch_size, dtype=torch.int64, device="cuda")
+            token_probs = None
+        if self.world_size > 1:
+            dist.broadcast(token_ids, src=0)
+        return token_ids, token_probs
+
+    def prepare_draft_prefill(self, seqs: list[Sequence], drafted_token_ids: list[list[int]]):
+        input_ids = []
+        positions = []
+        cu_seqlens = [0]
+        max_seqlen = 0
+        for seq, draft_ids in zip(seqs, drafted_token_ids):
+            token_ids = seq.token_ids + draft_ids
+            input_ids.extend(token_ids)
+            positions.extend(range(len(token_ids)))
+            cu_seqlens.append(cu_seqlens[-1] + len(token_ids))
+            max_seqlen = max(max_seqlen, len(token_ids))
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.empty(0, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        set_context(True, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, slot_mapping)
+        return input_ids, positions
+
+    def prepare_verify(self, seqs: list[Sequence], draft_token_ids: list[list[int]]):
+        input_ids = []
+        positions = []
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        max_seqlen_q = 0
+        max_seqlen_k = 0
+        slot_mapping = []
+        for seq, draft_ids in zip(seqs, draft_token_ids):
+            start = len(seq) - 1
+            end = len(seq) + len(draft_ids)
+            input_ids.append(seq.last_token)
+            input_ids.extend(draft_ids)
+            positions.extend(range(start, end))
+            seqlen_q = len(draft_ids) + 1
+            seqlen_k = end
+            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+            max_seqlen_q = max(max_seqlen_q, seqlen_q)
+            max_seqlen_k = max(max_seqlen_k, seqlen_k)
+            for pos in range(start, end):
+                block_idx = pos // self.block_size
+                block_offset = pos % self.block_size
+                slot_mapping.append(seq.block_table[block_idx] * self.block_size + block_offset)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        block_tables = self.prepare_block_tables(seqs)
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        return input_ids, positions, cu_seqlens_q
+
     @torch.inference_mode() # 推理模式
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
@@ -244,7 +318,106 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    def can_run_speculative(self, seqs: list[Sequence]) -> bool:
+        if self.draft_model is None or self.config.num_speculative_tokens <= 0:
+            return False
+        for seq in seqs:
+            remaining = seq.max_tokens - seq.num_completion_tokens
+            if remaining <= 1:
+                return False
+            num_draft_tokens = min(self.config.num_speculative_tokens, remaining)
+            if len(seq) + num_draft_tokens > len(seq.block_table) * self.block_size:
+                return False
+        return True
+
+    @torch.inference_mode()
+    def generate_draft_tokens(self, seqs: list[Sequence]) -> tuple[list[list[int]], list[torch.Tensor]]:
+        draft_token_ids = [[] for _ in seqs]
+        draft_token_probs = []
+        for _ in range(self.config.num_speculative_tokens):
+            active_indices = [
+                i for i, seq in enumerate(seqs)
+                if len(draft_token_ids[i]) < seq.max_tokens - seq.num_completion_tokens
+            ]
+            if not active_indices:
+                break
+            active_seqs = [seqs[i] for i in active_indices]
+            active_drafts = [draft_token_ids[i] for i in active_indices]
+            input_ids, positions = self.prepare_draft_prefill(active_seqs, active_drafts)
+            logits = self.draft_model.compute_logits(self.draft_model(input_ids, positions))
+            reset_context()
+            temperatures = self.prepare_sample(active_seqs)
+            token_ids, token_probs = self.sample_and_broadcast(logits if self.rank == 0 else None, temperatures, len(active_seqs))
+            full_probs = torch.zeros(len(seqs), dtype=torch.float32, device="cuda") if self.rank == 0 else None
+            if self.rank == 0:
+                full_probs[active_indices] = token_probs
+            draft_token_probs.append(full_probs)
+            for local_idx, seq_idx in enumerate(active_indices):
+                draft_token_ids[seq_idx].append(int(token_ids[local_idx].item()))
+        return draft_token_ids, draft_token_probs
+
+    @torch.inference_mode()
+    def verify_draft_tokens(self, seqs: list[Sequence], draft_token_ids: list[list[int]]) -> torch.Tensor | None:
+        input_ids, positions, _ = self.prepare_verify(seqs, draft_token_ids)
+        hidden_states = self.model(input_ids, positions)
+        reset_context()
+        return self.model.compute_logits(hidden_states)
+
+    def accept_draft_tokens(
+        self,
+        seqs: list[Sequence],
+        draft_token_ids: list[list[int]],
+        draft_token_probs: list[torch.Tensor],
+        target_logits: torch.Tensor,
+    ) -> list[list[int]]:
+        accepted_token_ids = []
+        offset = 0
+        for seq_idx, (seq, draft_ids) in enumerate(zip(seqs, draft_token_ids)):
+            accepted = []
+            temperature = torch.tensor([seq.temperature], dtype=torch.float32, device="cuda")
+            rejected = False
+            remaining = seq.max_tokens - seq.num_completion_tokens
+            for draft_idx, draft_id in enumerate(draft_ids):
+                logits = target_logits[offset + draft_idx].unsqueeze(0)
+                probs = torch.softmax(logits.float() / temperature.unsqueeze(1), dim=-1)
+                target_prob = probs[0, draft_id]
+                draft_prob = draft_token_probs[draft_idx][seq_idx].clamp_min(1e-10)
+                accept_prob = torch.minimum(torch.ones_like(target_prob), target_prob / draft_prob)
+                if torch.rand((), device="cuda") <= accept_prob:
+                    accepted.append(draft_id)
+                    if not seq.ignore_eos and draft_id == self.config.eos:
+                        break
+                    if len(accepted) == remaining:
+                        break
+                else:
+                    token_id, _ = self.sample_logits(logits, temperature)
+                    accepted.append(int(token_id.item()))
+                    rejected = True
+                    break
+            if not rejected and len(accepted) < remaining:
+                bonus_logits = target_logits[offset + len(draft_ids)].unsqueeze(0)
+                token_id, _ = self.sample_logits(bonus_logits, temperature)
+                accepted.append(int(token_id.item()))
+            accepted_token_ids.append(accepted)
+            offset += len(draft_ids) + 1
+        return accepted_token_ids
+
+    def run_speculative_decode(self, seqs: list[Sequence]) -> list[list[int]] | None:
+        if not self.can_run_speculative(seqs):
+            return None
+        draft_token_ids, draft_token_probs = self.generate_draft_tokens(seqs)
+        if not draft_token_ids or any(not token_ids for token_ids in draft_token_ids):
+            return None
+        target_logits = self.verify_draft_tokens(seqs, draft_token_ids)
+        if self.rank != 0:
+            return None
+        return self.accept_draft_tokens(seqs, draft_token_ids, draft_token_probs, target_logits)
+
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        if not is_prefill:
+            speculative_token_ids = self.run_speculative_decode(seqs)
+            if speculative_token_ids is not None:
+                return speculative_token_ids
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)

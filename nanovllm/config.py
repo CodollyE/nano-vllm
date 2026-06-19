@@ -12,6 +12,9 @@ class Config:
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
+    speculative_model: str | None = None
+    num_speculative_tokens: int = 0
+    draft_hf_config: AutoConfig | None = None
     hf_config: AutoConfig | None = None
     eos: int = -1
     kvcache_block_size: int = 256
@@ -19,6 +22,12 @@ class Config:
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
+        assert self.num_speculative_tokens >= 0
+        if self.speculative_model is not None:
+            assert os.path.isdir(self.speculative_model)
+            assert self.num_speculative_tokens > 0
+            assert self.tensor_parallel_size == 1, "speculative decoding currently supports tensor_parallel_size=1"
+            self.draft_hf_config = AutoConfig.from_pretrained(self.speculative_model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)

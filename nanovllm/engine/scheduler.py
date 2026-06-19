@@ -107,8 +107,11 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+    def postprocess(self, seqs: list[Sequence], token_ids: list[int | list[int]], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids): # 每个seq对应他自己被调度返回的token_id
+            if isinstance(token_id, list):
+                seq.append_tokens(token_id[:-1])
+                seq.num_scheduled_tokens = len(token_id)
             self.block_manager.hash_blocks(seq)
             # 把本次写入kvcache的块进行hash，并在block_mannager中登记，后续可以按哈希复用这些block
             seq.num_cached_tokens += seq.num_scheduled_tokens
@@ -116,8 +119,13 @@ class Scheduler:
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 # prefill还没完
                 continue
-            seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            if isinstance(token_id, list):
+                seq.append_token(token_id[-1])
+                last_token_id = token_id[-1]
+            else:
+                seq.append_token(token_id)
+                last_token_id = token_id
+            if (not seq.ignore_eos and last_token_id == self.eos) or seq.num_completion_tokens >= seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq) # 回收kv cache资源
                 self.running.remove(seq)

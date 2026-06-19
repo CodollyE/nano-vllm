@@ -24,6 +24,7 @@ class LLMEngine:
         config = Config(model, **config_kwargs)
         Sequence.block_size = config.kvcache_block_size
         # sequence: 表示一次生成任务的序列，包含输入token， 状态与调度的相关字段
+        self.exited = False
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -47,6 +48,9 @@ class LLMEngine:
         # 保证进程结束前会调用该方法做清理（如通知子进程退出并 join）
 
     def exit(self):
+        if self.exited:
+            return
+        self.exited = True
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
